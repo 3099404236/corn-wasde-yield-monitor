@@ -1,22 +1,39 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
 try:
     from .config import OUTPUT_DIR
-    from .stage1_event_study import fetch_latest_corn_wasde_snapshot
+    from .stage1_event_study import fetch_corn_prices, fetch_latest_corn_wasde_snapshot
 except ImportError:
     from config import OUTPUT_DIR
-    from stage1_event_study import fetch_latest_corn_wasde_snapshot
+    from stage1_event_study import fetch_corn_prices, fetch_latest_corn_wasde_snapshot
 
 
-APP_TITLE = "WASDE Corn Yield Surprise Monitor"
-APP_WARNING = "信息工具，非交易信号。历史统计基于 2013-2024 CBOT 玉米日收盘事件研究。"
+APP_TITLE = "🌽 玉米WASDE报告追踪"
+APP_WARNING = "信息工具，非交易信号。"
+LATEST_SIGNAL_PATH = OUTPUT_DIR / "latest_signal.json"
+VERIFICATION_LOG_PATH = OUTPUT_DIR / "verification_log.csv"
+VERIFICATION_COLUMNS = [
+    "report_date",
+    "surprise_bu",
+    "surprise_text",
+    "direction_key",
+    "direction_symbol",
+    "days_elapsed",
+    "current_return_pct",
+    "display_move",
+    "judgement",
+    "report_close",
+    "latest_close",
+    "report_trade_date",
+    "latest_trade_date",
+]
 
 
 def _require_output(path: Path) -> Path:
@@ -26,31 +43,80 @@ def _require_output(path: Path) -> Path:
 
 
 @st.cache_data(show_spinner=False)
-def load_monitor_data() -> dict[str, pd.DataFrame | str]:
-    history = pd.read_csv(_require_output(OUTPUT_DIR / "stage1_event_panel.csv"), parse_dates=["report_date", "event_trading_date"])
-    direction = pd.read_csv(_require_output(OUTPUT_DIR / "drift_by_direction.csv"))
-    period = pd.read_csv(_require_output(OUTPUT_DIR / "drift_by_period.csv"))
-    beta_path = pd.read_csv(_require_output(OUTPUT_DIR / "drift_daily_beta_path.csv"))
-    warnings_path = OUTPUT_DIR / "warnings.log"
-    warnings_text = warnings_path.read_text(encoding="utf-8").strip() if warnings_path.exists() else ""
-    return {
-        "history": history.sort_values("report_date").reset_index(drop=True),
-        "direction": direction,
-        "period": period,
-        "beta_path": beta_path.sort_values("horizon").reset_index(drop=True),
-        "warnings_text": warnings_text,
-    }
+def load_history() -> pd.DataFrame:
+    history = pd.read_csv(
+        _require_output(OUTPUT_DIR / "stage1_event_panel.csv"),
+        parse_dates=["report_date", "event_trading_date"],
+    )
+    return history.sort_values("report_date").reset_index(drop=True)
 
 
-def snapshot_from_history_row(row: pd.Series) -> dict[str, object]:
-    return {
-        "report_date": pd.Timestamp(row["report_date"]),
-        "yield_prev": float(row["yield_prev"]),
-        "yield_curr": float(row["yield_curr"]),
-        "yield_surprise": float(row["yield_surprise"]),
-        "std_yield_surprise": float(row["std_yield_surprise"]),
-        "source_label": "本地历史最近一期",
-    }
+def empty_verification_log() -> pd.DataFrame:
+    return pd.DataFrame(columns=VERIFICATION_COLUMNS)
+
+
+def load_verification_log() -> pd.DataFrame:
+    if not VERIFICATION_LOG_PATH.exists():
+        return empty_verification_log()
+    log = pd.read_csv(
+        VERIFICATION_LOG_PATH,
+        parse_dates=["report_date", "report_trade_date", "latest_trade_date"],
+    )
+    for col in VERIFICATION_COLUMNS:
+        if col not in log.columns:
+            log[col] = np.nan
+    return log[VERIFICATION_COLUMNS].sort_values("report_date", ascending=False).reset_index(drop=True)
+
+
+def save_verification_log(log: pd.DataFrame) -> None:
+    log = log.copy()
+    if not log.empty:
+        log = log.sort_values("report_date", ascending=False).reset_index(drop=True)
+    VERIFICATION_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    log.to_csv(VERIFICATION_LOG_PATH, index=False, encoding="utf-8-sig")
+
+
+def load_latest_signal() -> dict[str, object] | None:
+    if not LATEST_SIGNAL_PATH.exists():
+        return None
+    try:
+        payload = json.loads(LATEST_SIGNAL_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return normalize_signal(payload)
+
+
+def save_latest_signal(signal: dict[str, object]) -> None:
+    payload = dict(signal)
+    for key in ["report_date", "report_month"]:
+        if key in payload and payload[key] is not None:
+            payload[key] = pd.Timestamp(payload[key]).strftime("%Y-%m-%d")
+    LATEST_SIGNAL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    LATEST_SIGNAL_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def normalize_signal(signal: dict[str, object] | None) -> dict[str, object] | None:
+    if signal is None:
+        return None
+    out = dict(signal)
+    if "report_date" in out and out["report_date"] is not None:
+        out["report_date"] = pd.Timestamp(out["report_date"])
+    if "report_month" in out and out["report_month"] is not None:
+        out["report_month"] = pd.Timestamp(out["report_month"])
+    return out
+
+
+def format_pct(value: float) -> str:
+    return f"{value:+.2f}%"
+
+
+def magnitude_label(std_surprise: float) -> str:
+    abs_std = abs(std_surprise) if not pd.isna(std_surprise) else np.nan
+    if pd.isna(abs_std) or abs_std < 0.5:
+        return "偏小"
+    if abs_std < 1.5:
+        return "中等"
+    return "偏大"
 
 
 def compute_snapshot_metrics(snapshot: dict[str, object], history: pd.DataFrame) -> dict[str, object]:
@@ -61,459 +127,418 @@ def compute_snapshot_metrics(snapshot: dict[str, object], history: pd.DataFrame)
     if std_surprise is None or pd.isna(std_surprise):
         std_surprise = raw_surprise / hist_std if hist_std and not np.isnan(hist_std) else np.nan
     std_surprise = float(std_surprise) if std_surprise is not None else np.nan
-    percentile = float((hist_surprise <= raw_surprise).mean() * 100) if not hist_surprise.empty else np.nan
 
     if raw_surprise < 0:
         direction_key = "negative"
-        direction_label = "负 surprise"
-        implication = "yield下调 -> 历史上对应利多方向"
+        headline = "📉 本月单产下调了"
     elif raw_surprise > 0:
         direction_key = "positive"
-        direction_label = "正 surprise"
-        implication = "yield上调 -> 历史上对应利空方向"
+        headline = "📈 本月单产上调了"
     else:
         direction_key = "neutral"
-        direction_label = "零 surprise"
-        implication = "与上月持平"
+        headline = "➡️ 本月单产没变"
 
     return {
         **snapshot,
+        "report_date": pd.Timestamp(snapshot["report_date"]),
+        "yield_prev": float(snapshot["yield_prev"]),
+        "yield_curr": float(snapshot["yield_curr"]),
+        "yield_surprise": raw_surprise,
         "std_surprise": std_surprise,
         "std_yield_surprise": std_surprise,
-        "percentile": percentile,
+        "size_label": magnitude_label(std_surprise),
         "direction_key": direction_key,
-        "direction_label": direction_label,
-        "direction_implication": implication,
-        "is_large": bool(not np.isnan(std_surprise) and abs(std_surprise) > 1.5),
+        "headline": headline,
+        "source_label": snapshot.get("source_label", "实时抓取"),
     }
 
 
-def significance_badge(pvalue: float) -> str:
-    if pvalue < 0.05:
-        return "✅ 显著"
-    if pvalue < 0.10:
-        return "⚠️ 边际显著"
-    return "❌ 不显著"
+def build_history_summary(history: pd.DataFrame) -> dict[str, dict[str, float]]:
+    def summarize(group: pd.DataFrame) -> dict[str, float]:
+        count = len(group)
+        up_count = int((group["car_0_p5"] > 0).sum()) if count else 0
+        return {
+            "count": count,
+            "avg_move_pct": float(group["car_0_p5"].mean() * 100) if count else 0.0,
+            "up_count": up_count,
+            "up_rate": float(up_count / count) if count else np.nan,
+        }
 
-
-def describe_negative_period_trend(first_mean: float, second_mean: float, second_p: float) -> str:
-    if second_mean <= 0:
-        return "后半段消失"
-    if second_p >= 0.10:
-        return "后半段不稳健"
-    ratio = second_mean / first_mean if first_mean else np.nan
-    if not np.isnan(ratio) and ratio >= 0.85:
-        return "基本稳定"
-    if not np.isnan(ratio) and ratio >= 0.55:
-        return "略降但仍存在"
-    return "明显衰减"
+    return {
+        "negative": summarize(history.loc[history["yield_surprise"] < 0]),
+        "positive": summarize(history.loc[history["yield_surprise"] > 0]),
+        "neutral": summarize(history.loc[history["yield_surprise"] == 0]),
+    }
 
 
 def setup_page() -> None:
-    st.set_page_config(page_title=APP_TITLE, page_icon="🌽", layout="wide")
+    st.set_page_config(page_title="玉米WASDE报告追踪", page_icon="🌽", layout="wide")
     st.markdown(
         """
         <style>
-        .block-container {padding-top: 2rem; padding-bottom: 2.25rem; max-width: 1180px;}
-        .monitor-card, .stat-card {
-            border-radius: 24px;
-            padding: 1.2rem 1.35rem;
-            border: 1px solid rgba(17, 24, 39, 0.10);
-            box-shadow: 0 14px 34px rgba(15, 23, 42, 0.08);
-        }
-        .monitor-card.negative, .stat-card.negative {
-            background: linear-gradient(135deg, #e8f7ec 0%, #d7f0de 100%);
-        }
-        .monitor-card.positive, .stat-card.positive {
-            background: linear-gradient(135deg, #f3f4f6 0%, #e8ebef 100%);
-        }
-        .monitor-card.neutral {
-            background: linear-gradient(135deg, #f8fafc 0%, #eef2f7 100%);
-        }
-        .monitor-card.large {
-            border: 3px solid #c1121f;
-        }
-        .eyebrow {
-            font-size: 0.78rem;
-            text-transform: uppercase;
-            letter-spacing: 0.08em;
-            color: #4b5563;
-            margin-bottom: 0.35rem;
-        }
-        .card-title {
-            font-size: 1.45rem;
-            font-weight: 700;
-            color: #111827;
-            margin-bottom: 0.2rem;
-        }
-        .subtle {
-            color: #4b5563;
-            font-size: 0.96rem;
-        }
-        .metric-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
-            gap: 0.75rem 1rem;
-            margin-top: 1rem;
-        }
-        .metric-label {
-            font-size: 0.78rem;
-            text-transform: uppercase;
-            letter-spacing: 0.06em;
-            color: #6b7280;
-        }
-        .metric-value {
-            font-size: 1.1rem;
-            font-weight: 700;
-            color: #111827;
-            margin-top: 0.15rem;
-        }
-        .pill {
-            display: inline-block;
-            padding: 0.18rem 0.55rem;
+        .block-container {padding-top: 1.6rem; padding-bottom: 2rem; max-width: 980px;}
+        .stButton > button {
             border-radius: 999px;
-            font-size: 0.78rem;
+            min-height: 3.1rem;
+            font-size: 1rem;
             font-weight: 700;
-            margin-right: 0.4rem;
         }
-        .pill.green {background: #cdeed5; color: #0f5132;}
-        .pill.gray {background: #e5e7eb; color: #374151;}
-        .pill.red {background: #ffd8dd; color: #9f1239;}
-        .card-warning {
+        .panel {
+            border-radius: 24px;
+            padding: 1.3rem 1.45rem;
             margin-top: 1rem;
-            padding-top: 0.8rem;
-            border-top: 1px solid rgba(17, 24, 39, 0.09);
-            color: #7f1d1d;
-            font-weight: 600;
+            border: 1px solid rgba(17, 24, 39, 0.08);
+            box-shadow: 0 10px 26px rgba(15, 23, 42, 0.08);
         }
-        .stat-line {
-            display: flex;
-            justify-content: space-between;
-            gap: 1rem;
-            padding: 0.18rem 0;
-            color: #111827;
+        .panel.green {
+            background: linear-gradient(135deg, #e5f6e8 0%, #d6efdc 100%);
+            color: #0f5132;
         }
-        .stat-line .label {color: #4b5563;}
+        .panel.gray {
+            background: linear-gradient(135deg, #f3f4f6 0%, #e5e7eb 100%);
+            color: #374151;
+        }
+        .panel.red {
+            background: linear-gradient(135deg, #fde8ea 0%, #f9d2d7 100%);
+            color: #8a1c2e;
+        }
+        .panel-title {
+            font-size: 1.95rem;
+            font-weight: 800;
+            line-height: 1.25;
+            margin-bottom: 0.85rem;
+        }
+        .panel-line {
+            font-size: 1.1rem;
+            line-height: 1.75;
+            margin: 0.15rem 0;
+        }
+        .panel-big {
+            font-size: 1.2rem;
+            font-weight: 700;
+            margin: 0.45rem 0 0.65rem 0;
+        }
+        .panel-tip {
+            font-size: 1.05rem;
+            font-weight: 700;
+            margin-top: 0.75rem;
+        }
+        .table-title {
+            font-size: 1.05rem;
+            font-weight: 700;
+            margin-top: 1.5rem;
+            margin-bottom: 0.4rem;
+        }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
 
-def render_latest_card(snapshot_metrics: dict[str, object]) -> None:
-    tone = snapshot_metrics["direction_key"]
-    pill_class = "green" if tone == "negative" else "gray" if tone == "positive" else "gray"
-    large_pill = '<span class="pill red">大 surprise</span>' if snapshot_metrics["is_large"] else ""
-    std_text = "N/A" if np.isnan(snapshot_metrics["std_surprise"]) else f"{snapshot_metrics['std_surprise']:+.2f}σ"
-    pct_text = "N/A" if np.isnan(snapshot_metrics["percentile"]) else f"{snapshot_metrics['percentile']:.0f}%"
-    card_class = f"monitor-card {tone}" + (" large" if snapshot_metrics["is_large"] else "")
+def render_signal_card(signal: dict[str, object], summary: dict[str, dict[str, float]]) -> None:
+    prev_yield = signal["yield_prev"]
+    curr_yield = signal["yield_curr"]
+    surprise = signal["yield_surprise"]
 
-    st.markdown(
-        f"""
-        <div class="{card_class}">
-            <div class="eyebrow">Latest report snapshot</div>
-            <div class="card-title">🌽 {APP_TITLE}</div>
-            <div class="subtle">来源: {snapshot_metrics.get("source_label", "实时抓取")}</div>
-            <div style="margin-top:0.8rem;">
-                <span class="pill {pill_class}">{snapshot_metrics['direction_label']}</span>
-                {large_pill}
-            </div>
-            <div class="metric-grid">
-                <div>
-                    <div class="metric-label">最新报告</div>
-                    <div class="metric-value">{pd.Timestamp(snapshot_metrics['report_date']).strftime("%Y-%m-%d")}</div>
-                </div>
-                <div>
-                    <div class="metric-label">Yield 估计</div>
-                    <div class="metric-value">{snapshot_metrics['yield_curr']:.1f} bu/acre</div>
-                </div>
-                <div>
-                    <div class="metric-label">上月 Yield</div>
-                    <div class="metric-value">{snapshot_metrics['yield_prev']:.1f} bu/acre</div>
-                </div>
-                <div>
-                    <div class="metric-label">Surprise</div>
-                    <div class="metric-value">{snapshot_metrics['yield_surprise']:+.1f} bu/acre ({std_text})</div>
-                </div>
-                <div>
-                    <div class="metric-label">历史百分位</div>
-                    <div class="metric-value">{pct_text}</div>
-                </div>
-                <div>
-                    <div class="metric-label">方向解释</div>
-                    <div class="metric-value">{snapshot_metrics['direction_implication']}</div>
-                </div>
-            </div>
-            <div class="card-warning">⚠️ {APP_WARNING}</div>
+    if signal["direction_key"] == "negative":
+        hist = summary["negative"]
+        html = f"""
+        <div class="panel green">
+            <div class="panel-title">{signal['headline']}</div>
+            <div class="panel-line">上月: <strong>{prev_yield:.1f}</strong>　本月: <strong>{curr_yield:.1f}</strong></div>
+            <div class="panel-big">下调幅度: <strong>{surprise:+.1f} 蒲式耳/英亩（{signal['size_label']}）</strong></div>
+            <div class="panel-line">历史规律：这种情况出现过 <strong>{hist['count']}</strong> 次，之后5天玉米平均涨了 <strong>{hist['avg_move_pct']:.1f}%</strong>。</div>
+            <div class="panel-line"><strong>{hist['count']}</strong> 次里有 <strong>{hist['up_count']}</strong> 次确实涨了（<strong>{hist['up_rate']:.0%}</strong>）。</div>
+            <div class="panel-tip">👉 过5天再来点下面的按钮看看这次应验没有</div>
         </div>
-        """,
-        unsafe_allow_html=True,
-    )
+        """
+    elif signal["direction_key"] == "positive":
+        hist = summary["positive"]
+        html = f"""
+        <div class="panel gray">
+            <div class="panel-title">{signal['headline']}</div>
+            <div class="panel-line">上月: <strong>{prev_yield:.1f}</strong>　本月: <strong>{curr_yield:.1f}</strong></div>
+            <div class="panel-big">上调幅度: <strong>{surprise:+.1f} 蒲式耳/英亩（{signal['size_label']}）</strong></div>
+            <div class="panel-line">历史规律：这种情况出现过 <strong>{hist['count']}</strong> 次，之后5天没有明显的价格规律。</div>
+            <div class="panel-line">单产上调的消息市场通常当天就消化完了。</div>
+            <div class="panel-tip">👉 这次大概率没什么后续，但可以过几天验证</div>
+        </div>
+        """
+    else:
+        html = f"""
+        <div class="panel gray">
+            <div class="panel-title">{signal['headline']}</div>
+            <div class="panel-line">上月: <strong>{prev_yield:.1f}</strong>　本月: <strong>{curr_yield:.1f}</strong></div>
+            <div class="panel-big">没有新信息，不用关注。</div>
+        </div>
+        """
+    st.markdown(html, unsafe_allow_html=True)
 
 
-def render_reference_cards(direction: pd.DataFrame, period: pd.DataFrame) -> None:
-    direction_h5 = direction.loc[direction["horizon"] == 5].set_index("group_name")
-    period_h5 = period.loc[(period["metric"] == "signed_car") & (period["horizon"] == 5)].set_index("group_name")
-
-    neg = direction_h5.loc["Negative yield surprise"]
-    pos = direction_h5.loc["Positive yield surprise"]
-    neg_first = period_h5.loc["2013-2018 negative"]
-    neg_second = period_h5.loc["2019-2024 negative"]
-    trend_text = describe_negative_period_trend(float(neg_first["mean_bp"]), float(neg_second["mean_bp"]), float(neg_second["pvalue"]))
-
-    neg_html = f"""
-    <div class="stat-card negative">
-        <div class="eyebrow">Historical reference</div>
-        <div class="card-title">负 surprise 组 (yield↓)</div>
-        <div class="stat-line"><span class="label">历史样本</span><strong>{int(neg['n'])} 次</strong></div>
-        <div class="stat-line"><span class="label">CAR[0,+5]</span><strong>{neg['mean_bp']:.1f} bp</strong></div>
-        <div class="stat-line"><span class="label">p 值</span><strong>{neg['pvalue']:.4f}</strong></div>
-        <div class="stat-line"><span class="label">状态</span><strong>{significance_badge(float(neg['pvalue']))}</strong></div>
-        <div class="stat-line"><span class="label">前半段</span><strong>{neg_first['mean_bp']:.1f} bp {'✅' if neg_first['pvalue'] < 0.05 else '❌'}</strong></div>
-        <div class="stat-line"><span class="label">后半段</span><strong>{neg_second['mean_bp']:.1f} bp {'✅' if neg_second['pvalue'] < 0.05 else '❌'}</strong></div>
-        <div class="stat-line"><span class="label">趋势</span><strong>{trend_text}</strong></div>
-    </div>
-    """
-
-    pos_html = f"""
-    <div class="stat-card positive">
-        <div class="eyebrow">Historical reference</div>
-        <div class="card-title">正 surprise 组 (yield↑)</div>
-        <div class="stat-line"><span class="label">历史样本</span><strong>{int(pos['n'])} 次</strong></div>
-        <div class="stat-line"><span class="label">CAR[0,+5]</span><strong>{pos['mean_bp']:.1f} bp</strong></div>
-        <div class="stat-line"><span class="label">p 值</span><strong>{pos['pvalue']:.3f}</strong></div>
-        <div class="stat-line"><span class="label">状态</span><strong>{significance_badge(float(pos['pvalue']))}</strong></div>
-        <div class="stat-line"><span class="label">历史结论</span><strong>未见稳定后续漂移</strong></div>
-    </div>
-    """
-
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown(neg_html, unsafe_allow_html=True)
-    with col2:
-        st.markdown(pos_html, unsafe_allow_html=True)
+def get_active_signal() -> dict[str, object] | None:
+    signal = st.session_state.get("latest_signal")
+    if signal is not None:
+        return normalize_signal(signal)
+    signal = load_latest_signal()
+    if signal is not None:
+        st.session_state["latest_signal"] = signal
+    return signal
 
 
-def prepare_timeline_frame(history: pd.DataFrame, latest_snapshot: dict[str, object] | None) -> pd.DataFrame:
-    frame = history[["report_date", "yield_surprise", "std_yield_surprise", "car_0_p5"]].copy()
-    frame["car_0_p5_bp"] = frame["car_0_p5"] * 10000
-    frame["direction"] = np.where(
-        frame["yield_surprise"] < 0,
-        "Negative yield surprise",
-        np.where(frame["yield_surprise"] > 0, "Positive yield surprise", "Zero surprise"),
-    )
-    frame["is_latest"] = False
-
-    if latest_snapshot is None:
-        latest_idx = frame["report_date"].idxmax()
-        frame.loc[latest_idx, "is_latest"] = True
-        return frame
-
-    latest_date = pd.Timestamp(latest_snapshot["report_date"]).normalize()
-    latest_std = latest_snapshot.get("std_yield_surprise", latest_snapshot.get("std_surprise", np.nan))
-    latest_std = float(latest_std) if latest_std is not None and not pd.isna(latest_std) else np.nan
-    match = frame["report_date"].dt.normalize() == latest_date
-    if match.any():
-        frame.loc[match, "is_latest"] = True
-        frame.loc[match, "yield_surprise"] = float(latest_snapshot["yield_surprise"])
-        frame.loc[match, "std_yield_surprise"] = latest_std
-        return frame
-
-    extra = pd.DataFrame(
-        [
-            {
-                "report_date": latest_date,
-                "yield_surprise": float(latest_snapshot["yield_surprise"]),
-                "std_yield_surprise": latest_std,
-                "car_0_p5": np.nan,
-                "car_0_p5_bp": np.nan,
-                "direction": "Negative yield surprise" if latest_snapshot["yield_surprise"] < 0 else "Positive yield surprise",
-                "is_latest": True,
-            }
-        ]
-    )
-    return pd.concat([frame, extra], ignore_index=True).sort_values("report_date").reset_index(drop=True)
+def persist_active_signal(signal: dict[str, object]) -> None:
+    st.session_state["latest_signal"] = signal
+    save_latest_signal(signal)
 
 
-def render_surprise_timeline(history: pd.DataFrame, latest_snapshot: dict[str, object] | None) -> None:
-    frame = prepare_timeline_frame(history, latest_snapshot)
-    fig = go.Figure()
-    palette = {
-        "Negative yield surprise": "#2A9D8F",
-        "Positive yield surprise": "#9CA3AF",
-        "Zero surprise": "#CBD5E1",
+def fetch_latest_signal(history: pd.DataFrame) -> dict[str, object]:
+    snapshot = fetch_latest_corn_wasde_snapshot()
+    snapshot["source_label"] = "USDA 实时抓取"
+    return compute_snapshot_metrics(snapshot, history)
+
+
+def fetch_validation_result(signal: dict[str, object]) -> dict[str, object]:
+    report_date = pd.Timestamp(signal["report_date"]).normalize()
+    today = pd.Timestamp.today().normalize()
+    prices = fetch_corn_prices(report_date - pd.Timedelta(days=10), today)
+    prices = prices.copy()
+    prices["date"] = pd.to_datetime(prices["date"]).dt.normalize()
+    prices["close"] = pd.to_numeric(prices["close"], errors="coerce")
+    prices = prices.dropna(subset=["date", "close"]).drop_duplicates("date").sort_values("date").reset_index(drop=True)
+    if prices.empty:
+        raise RuntimeError("没有拿到玉米期货价格，暂时无法验证。")
+
+    price_dates = prices["date"].to_numpy(dtype="datetime64[ns]")
+    start_idx = int(np.searchsorted(price_dates, np.datetime64(report_date), side="left"))
+    if start_idx >= len(prices):
+        raise RuntimeError("报告日之后没有可用收盘价。")
+
+    start_row = prices.iloc[start_idx]
+    end_row = prices.iloc[-1]
+    start_close = float(start_row["close"])
+    end_close = float(end_row["close"])
+    if start_close <= 0:
+        raise RuntimeError("报告日收盘价异常，无法计算变动。")
+
+    return {
+        "report_trade_date": pd.Timestamp(start_row["date"]),
+        "latest_trade_date": pd.Timestamp(end_row["date"]),
+        "report_close": start_close,
+        "latest_close": end_close,
+        "days_elapsed": int((pd.Timestamp(end_row["date"]) - report_date).days),
+        "current_return_pct": (end_close / start_close - 1.0) * 100,
     }
 
-    for direction in ["Negative yield surprise", "Positive yield surprise", "Zero surprise"]:
-        sub = frame.loc[(frame["direction"] == direction) & (~frame["is_latest"])].copy()
-        if sub.empty:
-            continue
-        hover = [
-            (
-                f"日期: {date:%Y-%m-%d}<br>"
-                f"原始 surprise: {surprise:+.1f} bu/acre<br>"
-                f"CAR[0,+5]: {'N/A' if pd.isna(car) else f'{car:.1f} bp'}"
-            )
-            for date, surprise, car in zip(sub["report_date"], sub["yield_surprise"], sub["car_0_p5_bp"])
-        ]
-        fig.add_trace(
-            go.Scatter(
-                x=sub["report_date"],
-                y=sub["std_yield_surprise"],
-                mode="markers",
-                name=direction,
-                marker={"size": 9, "color": palette[direction], "opacity": 0.82},
-                hovertemplate="%{text}<extra></extra>",
-                text=hover,
-            )
-        )
 
-    latest = frame.loc[frame["is_latest"]].tail(1)
-    if not latest.empty:
-        row = latest.iloc[0]
-        latest_color = palette.get(str(row["direction"]), "#E76F51")
-        car_label = "N/A" if pd.isna(row["car_0_p5_bp"]) else f"{row['car_0_p5_bp']:.1f} bp"
-        fig.add_trace(
-            go.Scatter(
-                x=[row["report_date"]],
-                y=[row["std_yield_surprise"]],
-                mode="markers",
-                name="Latest",
-                marker={"size": 16, "color": latest_color, "line": {"color": "#111827", "width": 2}},
-                hovertemplate=(
-                    f"日期: {row['report_date']:%Y-%m-%d}<br>"
-                    f"原始 surprise: {row['yield_surprise']:+.1f} bu/acre<br>"
-                    f"CAR[0,+5]: {car_label}<extra></extra>"
-                ),
-            )
-        )
-
-    fig.update_layout(
-        margin={"l": 10, "r": 10, "t": 10, "b": 10},
-        xaxis_title="报告日期",
-        yaxis_title="标准化 yield surprise",
-        legend_title="方向",
-        height=420,
-        plot_bgcolor="white",
-        paper_bgcolor="white",
-    )
-    fig.update_yaxes(zeroline=True, zerolinewidth=1, zerolinecolor="#CBD5E1", gridcolor="#E5E7EB")
-    fig.update_xaxes(gridcolor="#F3F4F6")
-    st.plotly_chart(fig, use_container_width=True)
+def compare_negative_result(current_return_pct: float, history_avg_pct: float) -> str:
+    if current_return_pct <= 0:
+        return "和历史规律不一致"
+    diff = current_return_pct - history_avg_pct
+    if abs(diff) <= 0.8:
+        return "基本吻合"
+    if diff > 0:
+        return "比历史平均更强"
+    return "比历史平均偏弱"
 
 
-def render_beta_path(beta_path: pd.DataFrame) -> None:
-    fig = go.Figure()
-    fig.add_trace(
-        go.Scatter(
-            x=beta_path["horizon"],
-            y=beta_path["ci_high_bp"],
-            mode="lines",
-            line={"width": 0},
-            hoverinfo="skip",
-            showlegend=False,
-        )
+def compare_positive_result(current_return_pct: float) -> str:
+    if abs(current_return_pct) <= 1.5:
+        return "符合“没有明显规律”的预期"
+    return "这次波动偏大，但历史上单产上调后本就不稳定"
+
+
+def build_verification_record(signal: dict[str, object], validation: dict[str, object]) -> dict[str, object]:
+    current_return_pct = float(validation["current_return_pct"])
+    if signal["direction_key"] == "negative":
+        judgement = "✅" if current_return_pct > 0 else "❌"
+    elif signal["direction_key"] == "positive":
+        judgement = "—"
+    else:
+        judgement = "—"
+
+    return {
+        "report_date": pd.Timestamp(signal["report_date"]),
+        "surprise_bu": float(signal["yield_surprise"]),
+        "surprise_text": f"{signal['yield_surprise']:+.1f}",
+        "direction_key": signal["direction_key"],
+        "direction_symbol": "↓" if signal["direction_key"] == "negative" else "↑" if signal["direction_key"] == "positive" else "→",
+        "days_elapsed": int(validation["days_elapsed"]),
+        "current_return_pct": current_return_pct,
+        "display_move": f"{format_pct(current_return_pct)}（第{int(validation['days_elapsed'])}天）",
+        "judgement": judgement,
+        "report_close": float(validation["report_close"]),
+        "latest_close": float(validation["latest_close"]),
+        "report_trade_date": pd.Timestamp(validation["report_trade_date"]),
+        "latest_trade_date": pd.Timestamp(validation["latest_trade_date"]),
+    }
+
+
+def upsert_verification_log(log: pd.DataFrame, record: dict[str, object]) -> pd.DataFrame:
+    frame = log.copy()
+    if not frame.empty:
+        same_report = frame["report_date"].dt.normalize() == pd.Timestamp(record["report_date"]).normalize()
+        frame = frame.loc[~same_report].copy()
+    frame = pd.concat([pd.DataFrame([record]), frame], ignore_index=True)
+    frame = frame[VERIFICATION_COLUMNS]
+    return frame.sort_values("report_date", ascending=False).reset_index(drop=True)
+
+
+def summarize_verification_log(log: pd.DataFrame) -> dict[str, float]:
+    if log.empty:
+        return {"total": 0, "hit_count": 0, "miss_count": 0, "win_rate": np.nan}
+    judged = log.loc[(log["direction_key"] == "negative") & (log["judgement"].isin(["✅", "❌"]))].copy()
+    hit_count = int((judged["judgement"] == "✅").sum())
+    miss_count = int((judged["judgement"] == "❌").sum())
+    total = len(log)
+    win_rate = float(hit_count / len(judged)) if len(judged) else np.nan
+    return {"total": total, "hit_count": hit_count, "miss_count": miss_count, "win_rate": win_rate}
+
+
+def render_verification_card(
+    signal: dict[str, object],
+    record: dict[str, object],
+    summary: dict[str, dict[str, float]],
+    verification_stats: dict[str, float],
+) -> None:
+    days_elapsed = int(record["days_elapsed"])
+    current_return_pct = float(record["current_return_pct"])
+    report_close = float(record["report_close"])
+    latest_close = float(record["latest_close"])
+
+    if signal["direction_key"] == "negative":
+        tone = "green" if record["judgement"] == "✅" else "red"
+        history_avg = summary["negative"]["avg_move_pct"]
+        compare_text = compare_negative_result(current_return_pct, history_avg)
+        html = f"""
+        <div class="panel {tone}">
+            <div class="panel-title">验证结果（距报告发布已过{days_elapsed}天）</div>
+            <div class="panel-line">报告日收盘价: <strong>{report_close:.1f}</strong></div>
+            <div class="panel-line">今天收盘价: <strong>{latest_close:.1f}</strong></div>
+            <div class="panel-big">变动: <strong>{format_pct(current_return_pct)} {record['judgement']}</strong></div>
+            <div class="panel-line">历史平均: <strong>{history_avg:+.2f}%</strong></div>
+            <div class="panel-line">本次 vs 历史: <strong>{compare_text}</strong></div>
+            <div class="panel-line">📊 这是第 <strong>{verification_stats['total']}</strong> 次验证，累计验证记录：应验 <strong>{verification_stats['hit_count']}</strong> 次，未应验 <strong>{verification_stats['miss_count']}</strong> 次，胜率 <strong>{verification_stats['win_rate']:.0%}</strong></div>
+        </div>
+        """
+    elif signal["direction_key"] == "positive":
+        html = f"""
+        <div class="panel gray">
+            <div class="panel-title">验证结果（距报告发布已过{days_elapsed}天）</div>
+            <div class="panel-line">报告日收盘价: <strong>{report_close:.1f}</strong></div>
+            <div class="panel-line">今天收盘价: <strong>{latest_close:.1f}</strong></div>
+            <div class="panel-big">变动: <strong>{format_pct(current_return_pct)}</strong></div>
+            <div class="panel-line">历史规律：单产上调后没有稳定模式。</div>
+            <div class="panel-line">本次结果：<strong>{compare_positive_result(current_return_pct)}</strong></div>
+        </div>
+        """
+    else:
+        html = f"""
+        <div class="panel gray">
+            <div class="panel-title">验证结果（距报告发布已过{days_elapsed}天）</div>
+            <div class="panel-line">报告日收盘价: <strong>{report_close:.1f}</strong></div>
+            <div class="panel-line">今天收盘价: <strong>{latest_close:.1f}</strong></div>
+            <div class="panel-big">变动: <strong>{format_pct(current_return_pct)}</strong></div>
+            <div class="panel-line">上次单产没变，这次不做判断。</div>
+        </div>
+        """
+    st.markdown(html, unsafe_allow_html=True)
+
+
+def format_verification_table(log: pd.DataFrame) -> pd.DataFrame:
+    if log.empty:
+        return pd.DataFrame(columns=["报告日", "单产变化", "方向", "到今天变动", "应验？"])
+    table = log.copy().sort_values("report_date", ascending=False)
+    return pd.DataFrame(
+        {
+            "报告日": table["report_date"].dt.strftime("%Y-%m-%d"),
+            "单产变化": table["surprise_text"].map(lambda x: f"{x} 蒲式耳/英亩"),
+            "方向": table["direction_symbol"],
+            "到今天变动": table["display_move"],
+            "应验？": table["judgement"],
+        }
     )
-    fig.add_trace(
-        go.Scatter(
-            x=beta_path["horizon"],
-            y=beta_path["ci_low_bp"],
-            mode="lines",
-            line={"width": 0},
-            fill="tonexty",
-            fillcolor="rgba(29, 53, 87, 0.14)",
-            hoverinfo="skip",
-            name="95% CI",
-        )
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=beta_path["horizon"],
-            y=beta_path["beta_bp"],
-            mode="lines+markers",
-            line={"color": "#1D3557", "width": 3},
-            marker={"size": 8, "color": "#1D3557"},
-            name="β (bp / 1σ)",
-            customdata=np.column_stack([beta_path["pvalue"]]),
-            hovertemplate="Day +%{x}<br>β=%{y:.1f} bp / 1σ<br>p=%{customdata[0]:.3f}<extra></extra>",
-        )
-    )
-    fig.add_hline(y=0, line_width=1, line_color="#6B7280")
-    fig.update_layout(
-        margin={"l": 10, "r": 10, "t": 10, "b": 10},
-        xaxis_title="Day",
-        yaxis_title="β (bp / 1σ)",
-        height=420,
-        plot_bgcolor="white",
-        paper_bgcolor="white",
-        legend_title="路径",
-    )
-    fig.update_xaxes(dtick=1, gridcolor="#F3F4F6")
-    fig.update_yaxes(gridcolor="#E5E7EB")
-    st.plotly_chart(fig, use_container_width=True)
 
 
 def main() -> None:
     setup_page()
-    st.title(f"🌽 {APP_TITLE}")
-    st.warning(APP_WARNING)
+    st.title(APP_TITLE)
 
     try:
-        bundle = load_monitor_data()
+        history = load_history()
     except FileNotFoundError as exc:
         st.error(str(exc))
         st.stop()
 
-    history = bundle["history"]
-    direction = bundle["direction"]
-    period = bundle["period"]
-    beta_path = bundle["beta_path"]
-    warnings_text = bundle["warnings_text"]
+    summary = build_history_summary(history)
+    verification_log = load_verification_log()
 
-    st.caption(
-        f"历史样本覆盖 {history['report_date'].min():%Y-%m-%d} 到 {history['report_date'].max():%Y-%m-%d}；"
-        f" 页面启动只读取 `output/` 预计算结果，点击按钮才访问 USDA。"
-    )
-
-    button_col, meta_col = st.columns([1.2, 2.2])
-    with button_col:
-        fetch_clicked = st.button("抓取最新WASDE", type="primary", use_container_width=True)
-    with meta_col:
-        st.caption("每次点击只抓最近一期报告，不会全量重跑历史回测。")
-
-    if fetch_clicked:
-        with st.spinner("正在抓取USDA网站..."):
+    col1, col2 = st.columns(2)
+    if col1.button("报告出了，看看这次怎样", type="primary", use_container_width=True):
+        with st.spinner("正在抓取最新WASDE..."):
             try:
-                latest_snapshot = fetch_latest_corn_wasde_snapshot()
-                latest_snapshot["source_label"] = "USDA 实时抓取"
-                st.session_state["latest_snapshot"] = latest_snapshot
+                latest_signal = fetch_latest_signal(history)
+                persist_active_signal(latest_signal)
                 st.session_state["latest_fetch_error"] = ""
             except Exception as exc:
                 st.session_state["latest_fetch_error"] = str(exc)
 
-    error_message = st.session_state.get("latest_fetch_error", "")
-    if error_message:
-        st.error(f"抓取失败: {error_message}")
-        st.warning("请手动检查 USDA WASDE 发布页或网络可达性。")
+    if col2.button("过了几天了，验证一下", use_container_width=True):
+        active_signal = get_active_signal()
+        if active_signal is None:
+            st.warning("请先点上面的按钮获取最新报告。")
+        else:
+            with st.spinner("正在抓玉米期货价格..."):
+                try:
+                    validation = fetch_validation_result(active_signal)
+                    record = build_verification_record(active_signal, validation)
+                    verification_log = upsert_verification_log(verification_log, record)
+                    try:
+                        save_verification_log(verification_log)
+                    except Exception as exc:
+                        st.warning(f"验证记录暂时只保存在当前会话里：{exc}")
+                    st.session_state["last_verification"] = record
+                    st.session_state["verification_error"] = ""
+                except Exception as exc:
+                    st.session_state["verification_error"] = str(exc)
 
-    current_snapshot = st.session_state.get("latest_snapshot")
-    if current_snapshot is None:
-        current_snapshot = snapshot_from_history_row(history.iloc[-1])
-    snapshot_metrics = compute_snapshot_metrics(current_snapshot, history)
-    render_latest_card(snapshot_metrics)
+    fetch_error = st.session_state.get("latest_fetch_error", "")
+    if fetch_error:
+        st.error(f"抓取失败：{fetch_error}")
 
-    st.markdown("## 历史参考卡片")
-    render_reference_cards(direction, period)
+    verification_error = st.session_state.get("verification_error", "")
+    if verification_error:
+        st.error(f"验证失败：{verification_error}")
 
-    st.markdown("## 历史 Surprise 时间线")
-    render_surprise_timeline(history, snapshot_metrics if current_snapshot.get("source_label") == "USDA 实时抓取" else None)
+    active_signal = get_active_signal()
+    if active_signal is not None:
+        render_signal_card(active_signal, summary)
 
-    st.markdown("## 逐日 CAR 路径")
-    render_beta_path(beta_path)
+    last_verification = st.session_state.get("last_verification")
+    if last_verification is None and not verification_log.empty and active_signal is not None:
+        latest_row = verification_log.iloc[0].to_dict()
+        last_verification = {
+            **latest_row,
+            "report_date": pd.Timestamp(latest_row["report_date"]),
+            "report_trade_date": pd.Timestamp(latest_row["report_trade_date"]),
+            "latest_trade_date": pd.Timestamp(latest_row["latest_trade_date"]),
+        }
+    should_render_verification = False
+    if last_verification is not None and active_signal is not None:
+        should_render_verification = (
+            pd.Timestamp(last_verification["report_date"]).normalize()
+            == pd.Timestamp(active_signal["report_date"]).normalize()
+        )
+    if should_render_verification:
+        verification_stats = summarize_verification_log(verification_log)
+        render_verification_card({"direction_key": last_verification["direction_key"]}, last_verification, summary, verification_stats)
 
-    if warnings_text:
-        with st.expander("历史构建 WARNING / 运行说明"):
-            st.code(warnings_text)
+    st.markdown('<div class="table-title">历史验证记录</div>', unsafe_allow_html=True)
+    table = format_verification_table(verification_log)
+    if table.empty:
+        st.caption("还没有验证记录。")
+    else:
+        st.dataframe(table, use_container_width=True, hide_index=True)
+
+    st.caption(f"{APP_WARNING} 验证记录默认写在当前应用的本地文件里，应用重启后可能会丢失。")
 
 
 if __name__ == "__main__":
