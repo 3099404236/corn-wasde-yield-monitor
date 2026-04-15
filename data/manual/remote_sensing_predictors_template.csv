@@ -1,0 +1,3 @@
+date,signal_date,ndvi_anomaly,precip_anomaly,temp_anomaly,pdsi,inventory_to_use,basis,notes
+2024-07-31,2024-08-01,,,,,,,date 填观测月份月末；stage2 自动用 t-1 月预测下一期 WASDE
+2024-08-31,2024-09-03,,,,,,,signal_date 填该月信息真正公开日期；stage3 用它对齐未来20交易日收益

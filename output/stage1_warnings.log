@@ -1,0 +1,5 @@
+2013-10 未在 Cornell/ESMIS 过滤页面中匹配到 xls 版本，样本跳过
+2019-01 未在 Cornell/ESMIS 过滤页面中匹配到 xls 版本，样本跳过
+Yahoo ZC=F 价格获取失败 (HTTPSConnectionPool(host='query1.finance.yahoo.com', port=443): Max retries exceeded with url: /v8/finance/chart/ZC=F?period1=1349222400&period2=1737244800&interval=1d&includeAdjustedClose=true (Caused by NameResolutionError("<urllib3.connection.HTTPSConnection object at 0x73cf004d7770>: Failed to resolve 'query1.finance.yahoo.com' ([Errno -2] Name or service not known)")))
+Sina 玉米价格获取失败 (HTTPSConnectionPool(host='stock2.finance.sina.com.cn', port=443): Max retries exceeded with url: /futures/api/jsonp.php/var%20_S2026_4_14=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=C&_=2026_4_14&source=web (Caused by NameResolutionError("<urllib3.connection.HTTPSConnection object at 0x73ceffc26990>: Failed to resolve 'stock2.finance.sina.com.cn' ([Errno -2] Name or service not known)")))
+Corn 价格在线拉取失败，改用本地缓存 stage1_corn_price_daily.csv
