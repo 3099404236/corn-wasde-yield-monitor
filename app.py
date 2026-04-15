@@ -55,6 +55,24 @@ def empty_verification_log() -> pd.DataFrame:
     return pd.DataFrame(columns=VERIFICATION_COLUMNS)
 
 
+def normalize_verification_log(log: pd.DataFrame) -> pd.DataFrame:
+    frame = log.copy()
+    for col in VERIFICATION_COLUMNS:
+        if col not in frame.columns:
+            frame[col] = np.nan
+
+    for col in ["report_date", "report_trade_date", "latest_trade_date"]:
+        frame[col] = pd.to_datetime(frame[col], errors="coerce")
+
+    for col in ["surprise_bu", "days_elapsed", "current_return_pct", "report_close", "latest_close"]:
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+
+    for col in ["surprise_text", "direction_key", "direction_symbol", "display_move", "judgement"]:
+        frame[col] = frame[col].where(frame[col].notna(), "")
+
+    return frame[VERIFICATION_COLUMNS]
+
+
 def load_verification_log() -> pd.DataFrame:
     if not VERIFICATION_LOG_PATH.exists():
         return empty_verification_log()
@@ -62,14 +80,12 @@ def load_verification_log() -> pd.DataFrame:
         VERIFICATION_LOG_PATH,
         parse_dates=["report_date", "report_trade_date", "latest_trade_date"],
     )
-    for col in VERIFICATION_COLUMNS:
-        if col not in log.columns:
-            log[col] = np.nan
-    return log[VERIFICATION_COLUMNS].sort_values("report_date", ascending=False).reset_index(drop=True)
+    log = normalize_verification_log(log)
+    return log.sort_values("report_date", ascending=False).reset_index(drop=True)
 
 
 def save_verification_log(log: pd.DataFrame) -> None:
-    log = log.copy()
+    log = normalize_verification_log(log)
     if not log.empty:
         log = log.sort_values("report_date", ascending=False).reset_index(drop=True)
     VERIFICATION_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -373,16 +389,17 @@ def build_verification_record(signal: dict[str, object], validation: dict[str, o
 
 
 def upsert_verification_log(log: pd.DataFrame, record: dict[str, object]) -> pd.DataFrame:
-    frame = log.copy()
+    frame = normalize_verification_log(log)
     if not frame.empty:
         same_report = frame["report_date"].dt.normalize() == pd.Timestamp(record["report_date"]).normalize()
         frame = frame.loc[~same_report].copy()
     frame = pd.concat([pd.DataFrame([record]), frame], ignore_index=True)
-    frame = frame[VERIFICATION_COLUMNS]
+    frame = normalize_verification_log(frame)
     return frame.sort_values("report_date", ascending=False).reset_index(drop=True)
 
 
 def summarize_verification_log(log: pd.DataFrame) -> dict[str, float]:
+    log = normalize_verification_log(log)
     if log.empty:
         return {"total": 0, "hit_count": 0, "miss_count": 0, "win_rate": np.nan}
     judged = log.loc[(log["direction_key"] == "negative") & (log["judgement"].isin(["✅", "❌"]))].copy()
@@ -444,12 +461,13 @@ def render_verification_card(
 
 
 def format_verification_table(log: pd.DataFrame) -> pd.DataFrame:
+    log = normalize_verification_log(log)
     if log.empty:
         return pd.DataFrame(columns=["报告日", "单产变化", "方向", "到今天变动", "应验？"])
     table = log.copy().sort_values("report_date", ascending=False)
     return pd.DataFrame(
         {
-            "报告日": table["report_date"].dt.strftime("%Y-%m-%d"),
+            "报告日": table["report_date"].dt.strftime("%Y-%m-%d").fillna(""),
             "单产变化": table["surprise_text"].map(lambda x: f"{x} 蒲式耳/英亩"),
             "方向": table["direction_symbol"],
             "到今天变动": table["display_move"],
