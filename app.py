@@ -79,6 +79,7 @@ def compute_snapshot_metrics(snapshot: dict[str, object], history: pd.DataFrame)
     return {
         **snapshot,
         "std_surprise": std_surprise,
+        "std_yield_surprise": std_surprise,
         "percentile": percentile,
         "direction_key": direction_key,
         "direction_label": direction_label,
@@ -309,11 +310,13 @@ def prepare_timeline_frame(history: pd.DataFrame, latest_snapshot: dict[str, obj
         return frame
 
     latest_date = pd.Timestamp(latest_snapshot["report_date"]).normalize()
+    latest_std = latest_snapshot.get("std_yield_surprise", latest_snapshot.get("std_surprise", np.nan))
+    latest_std = float(latest_std) if latest_std is not None and not pd.isna(latest_std) else np.nan
     match = frame["report_date"].dt.normalize() == latest_date
     if match.any():
         frame.loc[match, "is_latest"] = True
         frame.loc[match, "yield_surprise"] = float(latest_snapshot["yield_surprise"])
-        frame.loc[match, "std_yield_surprise"] = float(latest_snapshot["std_yield_surprise"])
+        frame.loc[match, "std_yield_surprise"] = latest_std
         return frame
 
     extra = pd.DataFrame(
@@ -321,7 +324,7 @@ def prepare_timeline_frame(history: pd.DataFrame, latest_snapshot: dict[str, obj
             {
                 "report_date": latest_date,
                 "yield_surprise": float(latest_snapshot["yield_surprise"]),
-                "std_yield_surprise": float(latest_snapshot["std_yield_surprise"]),
+                "std_yield_surprise": latest_std,
                 "car_0_p5": np.nan,
                 "car_0_p5_bp": np.nan,
                 "direction": "Negative yield surprise" if latest_snapshot["yield_surprise"] < 0 else "Positive yield surprise",
@@ -503,7 +506,7 @@ def main() -> None:
     render_reference_cards(direction, period)
 
     st.markdown("## 历史 Surprise 时间线")
-    render_surprise_timeline(history, current_snapshot if current_snapshot.get("source_label") == "USDA 实时抓取" else None)
+    render_surprise_timeline(history, snapshot_metrics if current_snapshot.get("source_label") == "USDA 实时抓取" else None)
 
     st.markdown("## 逐日 CAR 路径")
     render_beta_path(beta_path)
